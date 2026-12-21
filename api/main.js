@@ -1,4 +1,8 @@
-const VoiceResponse = require('twilio').twiml.VoiceResponse;
+const twilio = require('twilio');
+
+const GUIDE_SECONDS = 3600;
+const FORWARDED_EXTENSION_SECONDS = 4 * GUIDE_SECONDS;
+const MAX_WELCOMES = 20; // ~6 minutes at 16.5 seconds plus a 2-second wait
 
 const validExtensions = [
   '1',
@@ -142,43 +146,64 @@ const validExtensions = [
   '160',
 ]
 
-module.exports = (req, res) => {
-  const twimlResponse = new VoiceResponse();
+module.exports = async (req, res) => {
+  const { TWILIO_ACCOUNT_SID: sid, TWILIO_AUTH_TOKEN: token } = process.env;
+  if (!sid || !token) return res.status(500).end();
 
-  if (req.body?.Digits) {
-    const digits = req.body.Digits;
-
-    if (digits === '777') {
-      // easter egg (and for phone verifications)
-      twimlResponse.say('Connecting you to human: Jacob Ford')
-      twimlResponse.dial('267-421-9885')
-      twimlResponse.say('Human contact terminated')
-    }
-
-    else if (validExtensions.includes(digits)) {
-      // Construct the audio file URL using the provided reference number.
-      const audioUrl = `https://audioguide.mmm.museum/2024/${digits}.mp3`;
-      twimlResponse.play(audioUrl);
-    }
-
-    else {
-      // If the input is out of range, ask again.
-      twimlResponse.say('There is no audio for that reference number. Please try another.');
-    }
-
-    twimlResponse.redirect('/api/main');
-
-  } else {
-    // Initial prompt for the user.
-    twimlResponse.gather({
-      input: 'speech dtmf',
-      timeout: 2,
-      numDigits: 3,
-      action: '/api/main',
-    }).play('https://audioguide.mmm.museum/prompts/welcome.mp3');
-    twimlResponse.redirect('/api/main');
+  const url = `https://${req.headers.host}${req.url}`;
+  const signature = req.headers['x-twilio-signature'];
+  if (req.method !== 'POST' || !signature || req.body?.AccountSid !== sid ||
+      !twilio.validateRequest(token, signature, url, req.body)) {
+    return res.status(403).end();
   }
 
   res.setHeader('Content-Type', 'text/xml');
-  res.send(twimlResponse.toString());
+  const response = new twilio.twiml.VoiceResponse();
+  const query = new URL(url).searchParams;
+  const { Digits: digits, CallSid } = req.body;
+
+  const forwardedExtension = digits === '777';
+
+  // The first Gather callback (input or timeout) runs after Twilio answers.
+  // TimeLimit is total call duration, including time already spent in the menu.
+  if (forwardedExtension || query.has('first') || query.has('afterDial')) {
+    try {
+      await twilio(sid, token, { timeout: 5000 }).calls(CallSid).update({
+        timeLimit: forwardedExtension ? FORWARDED_EXTENSION_SECONDS : GUIDE_SECONDS,
+      });
+    } catch (error) {
+      // Includes returning from 777 after the original hour has elapsed.
+      console.error('Cannot apply Twilio call limit', error.code);
+      response.hangup();
+      return res.send(response.toString());
+    }
+  }
+
+  if (forwardedExtension) {
+    response.say('Connecting you to human: Jacob Ford');
+    response.dial({ action: '/api/main?afterDial=1' }, '267-421-9885');
+  } else if (digits || query.has('afterDial')) {
+    if (query.has('afterDial')) {
+      response.say('Human contact terminated');
+    } else if (validExtensions.includes(digits)) {
+      response.play(`https://audioguide.mmm.museum/2024/${digits}.mp3`);
+    } else {
+      response.say('There is no audio for that reference number. Please try another.');
+    }
+    response.redirect('/api/main?welcomes=0');
+  } else {
+    const welcomes = Number(query.get('welcomes'));
+    if (welcomes >= MAX_WELCOMES) {
+      response.hangup();
+    } else {
+      const first = query.has('welcomes') ? '' : '&first=1';
+      const next = `/api/main?welcomes=${welcomes + 1}${first}`;
+      response.gather({
+        input: 'speech dtmf', timeout: 2, numDigits: 3, action: next,
+      }).play('https://audioguide.mmm.museum/prompts/welcome.mp3');
+      response.redirect(next);
+    }
+  }
+
+  return res.send(response.toString());
 };
